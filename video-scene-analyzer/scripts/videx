@@ -1,0 +1,274 @@
+#!/usr/bin/env bash
+#
+# videx - Video frame extraction for scene analysis
+#
+# Usage:
+#   videx overview <video> [interval] [width] [triplet]
+#   videx range <video> <start>-<end> [--fps=N] [--width=N] [--triplet=N]
+#   videx zoom <video> <time> [--hd]
+#
+# Output: Creates timestamped frames in ./videx-out/<video-basename>/
+#
+# Time formats: 1:30, 01:30, 1:30.5, 90 (seconds)
+
+set -euo pipefail
+
+die() { echo "error: $*" >&2; exit 1; }
+
+# Fix bc output: .1 -> 0.1, -.1 -> -0.1
+fix_num() { sed 's/^\./0./; s/^-\./-0./'; }
+
+# Normalize time to seconds (handles 1:30, 01:30:00, 90, etc.)
+time_to_seconds() {
+    local t="$1"
+    if [[ "$t" =~ ^([0-9]+):([0-9]+):([0-9.]+)$ ]]; then
+        echo "$(( ${BASH_REMATCH[1]} * 3600 + ${BASH_REMATCH[2]} * 60 )) + ${BASH_REMATCH[3]}" | bc
+    elif [[ "$t" =~ ^([0-9]+):([0-9.]+)$ ]]; then
+        echo "$(( ${BASH_REMATCH[1]} * 60 )) + ${BASH_REMATCH[2]}" | bc
+    else
+        echo "$t"
+    fi
+}
+
+# Format seconds back to timestamp for filenames
+seconds_to_timestamp() {
+    local s="$1"
+    local h m sec
+    h=$(echo "$s / 3600" | bc)
+    m=$(echo "($s % 3600) / 60" | bc)
+    sec=$(echo "$s % 60" | bc)
+    printf "%02d-%02d-%05.2f" "$h" "$m" "$sec"
+}
+
+# Get video duration in seconds
+get_duration() {
+    ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$1" 2>/dev/null || echo "0"
+}
+
+cmd_overview() {
+    local video="$1"
+    local interval="${2:-10}"
+    local width="${3:-320}"
+    local triplet="${4:-0.1}"
+
+    [[ -f "$video" ]] || die "video not found: $video"
+
+    local name=$(basename "${video%.*}")
+    local outdir="./videx-out/$name/overview"
+    mkdir -p "$outdir"
+
+    local duration=$(get_duration "$video")
+
+    echo "Extracting overview triplets (${interval}s intervals, ±${triplet}s, ${width}px)..."
+
+    # Extract triplet frames at each sample point: t-δ, t, t+δ
+    local t=0
+    local frame_num=0
+    while (( $(echo "$t < $duration" | bc -l) )); do
+        for offset in "-$triplet" "0" "$triplet"; do
+            local sample=$(echo "$t + $offset" | bc -l | fix_num)
+            # Clamp to 0
+            if (( $(echo "$sample < 0" | bc -l) )); then sample="0"; fi
+            if (( $(echo "$sample >= $duration" | bc -l) )); then continue; fi
+
+            local ts=$(seconds_to_timestamp "$sample")
+            local suffix=""
+            if [[ "$offset" == "-$triplet" ]]; then suffix="_a";
+            elif [[ "$offset" == "0" ]]; then suffix="_b";
+            else suffix="_c"; fi
+
+            ffmpeg -ss "$sample" -i "$video" \
+                -vf "select=eq(n\,0),scale=$width:-1" \
+                -q:v 3 \
+                -frames:v 1 \
+                "$outdir/t_${ts}${suffix}.jpg" \
+                -y -loglevel error
+        done
+        t=$(echo "$t + $interval" | bc -l | fix_num)
+    done
+
+    local count=$(ls -1 "$outdir"/*.jpg 2>/dev/null | wc -l | tr -d ' ')
+    echo "Created $count frames ($((count / 3)) triplets) in $outdir"
+    echo "$outdir"
+}
+
+cmd_range() {
+    local video="$1"
+    local range="$2"
+    local fps="${3:-2}"
+    local width="${4:-1280}"
+    local triplet="${5:-0}"
+
+    [[ -f "$video" ]] || die "video not found: $video"
+    [[ "$range" =~ ^([^-]+)-(.+)$ ]] || die "invalid range format, use: start-end (e.g., 1:30-2:00)"
+
+    local start_time="${BASH_REMATCH[1]}"
+    local end_time="${BASH_REMATCH[2]}"
+    local start_sec=$(time_to_seconds "$start_time")
+    local end_sec=$(time_to_seconds "$end_time")
+    local duration=$(echo "$end_sec - $start_sec" | bc)
+
+    local name=$(basename "${video%.*}")
+    local range_safe="${start_time//:/-}_${end_time//:/-}"
+    local outdir="./videx-out/$name/range_${range_safe}"
+    mkdir -p "$outdir"
+
+    if [[ "$triplet" != "0" ]]; then
+        echo "Extracting range $start_time to $end_time (${fps}fps, ±${triplet}s triplets, ${width}px)..."
+
+        local t="$start_sec"
+        local step=$(echo "1 / $fps" | bc -l | fix_num)
+        while (( $(echo "$t < $end_sec" | bc -l) )); do
+            for offset in "-$triplet" "0" "$triplet"; do
+                local sample=$(echo "$t + $offset" | bc -l | fix_num)
+                if (( $(echo "$sample < $start_sec" | bc -l) )); then sample="$start_sec"; fi
+                if (( $(echo "$sample >= $end_sec" | bc -l) )); then continue; fi
+
+                local ts=$(seconds_to_timestamp "$sample")
+                local suffix=""
+                if [[ "$offset" == "-$triplet" ]]; then suffix="_a";
+                elif [[ "$offset" == "0" ]]; then suffix="_b";
+                else suffix="_c"; fi
+
+                ffmpeg -ss "$sample" -i "$video" \
+                    -vf "select=eq(n\,0),scale=$width:-1" \
+                    -q:v 2 \
+                    -frames:v 1 \
+                    "$outdir/t_${ts}${suffix}.jpg" \
+                    -y -loglevel error
+            done
+            t=$(echo "$t + $step" | bc -l | fix_num)
+        done
+    else
+        echo "Extracting range $start_time to $end_time (${fps}fps, ${width}px)..."
+
+        ffmpeg -ss "$start_sec" -i "$video" -t "$duration" \
+            -vf "fps=$fps,scale=$width:-1" \
+            -q:v 2 \
+            -vsync vfr \
+            "$outdir/frame_%04d.jpg" \
+            -y -loglevel error
+
+        # Rename with actual timestamps
+        local i=0
+        for f in "$outdir"/frame_*.jpg; do
+            [[ -f "$f" ]] || continue
+            local frame_sec=$(echo "$start_sec + ($i / $fps)" | bc -l | fix_num)
+            local ts=$(seconds_to_timestamp "$frame_sec")
+            mv "$f" "$outdir/t_${ts}.jpg"
+            ((i++)) || true
+        done
+    fi
+
+    local count=$(ls -1 "$outdir"/*.jpg 2>/dev/null | wc -l | tr -d ' ')
+    echo "Created $count frames in $outdir"
+    echo "$outdir"
+}
+
+cmd_zoom() {
+    local video="$1"
+    local time="$2"
+    local hd="${3:-}"
+
+    [[ -f "$video" ]] || die "video not found: $video"
+
+    local time_sec=$(time_to_seconds "$time")
+    local name=$(basename "${video%.*}")
+    local outdir="./videx-out/$name/zoom"
+    mkdir -p "$outdir"
+
+    local ts=$(seconds_to_timestamp "$time_sec")
+    local outfile="$outdir/t_${ts}.jpg"
+
+    local scale_filter=""
+    if [[ "$hd" != "--hd" ]]; then
+        scale_filter=",scale=1920:-1"
+    fi
+
+    echo "Extracting frame at $time..."
+
+    ffmpeg -ss "$time_sec" -i "$video" \
+        -vf "select=eq(n\,0)${scale_filter}" \
+        -q:v 1 \
+        -frames:v 1 \
+        "$outfile" \
+        -y -loglevel error
+
+    echo "Created: $outfile"
+    echo "$outfile"
+}
+
+cmd_help() {
+    cat << 'EOF'
+videx - Video frame extraction for scene analysis
+
+USAGE:
+    videx <command> <video> [options]
+
+COMMANDS:
+    overview <video> [interval] [width] [triplet]
+        Extract thumbnail triplet frames at regular intervals
+        Default: 10s intervals, 320px width, 0.1s triplet delta
+
+    range <video> <start-end> [--fps=N] [--width=N] [--triplet=N]
+        Extract frames from a time range
+        Default: 2fps, 1280px width
+        Example: videx range video.mp4 1:30-2:00 --fps=5
+
+    zoom <video> <time> [--hd]
+        Extract a single frame at specific timestamp
+        Default: 1920px width
+        --hd: Full resolution (no scaling)
+
+TIME FORMATS:
+    1:30      = 1 minute 30 seconds
+    01:30:00  = 1 hour 30 minutes
+    90        = 90 seconds
+    1:30.5    = 1 minute 30.5 seconds
+
+OUTPUT:
+    Frames saved to ./videx-out/<video-name>/<command>/
+    Files named with timestamps: t_HH-MM-SS.SS.jpg
+EOF
+}
+
+# Parse arguments
+[[ $# -lt 1 ]] && { cmd_help; exit 0; }
+
+command="$1"
+shift
+
+case "$command" in
+    overview)
+        [[ $# -lt 1 ]] && die "usage: videx overview <video> [interval] [width] [triplet]"
+        cmd_overview "$1" "${2:-10}" "${3:-320}" "${4:-0.1}"
+        ;;
+    range)
+        [[ $# -lt 2 ]] && die "usage: videx range <video> <start-end> [--fps=N] [--width=N] [--triplet=N]"
+        video="$1"
+        range="$2"
+        shift 2
+        fps=2
+        width=1280
+        triplet=0
+        for arg in "$@"; do
+            case "$arg" in
+                --fps=*) fps="${arg#--fps=}" ;;
+                --width=*) width="${arg#--width=}" ;;
+                --triplet=*) triplet="${arg#--triplet=}" ;;
+                --triplet) triplet="0.1" ;;
+            esac
+        done
+        cmd_range "$video" "$range" "$fps" "$width" "$triplet"
+        ;;
+    zoom)
+        [[ $# -lt 2 ]] && die "usage: videx zoom <video> <time> [--hd]"
+        cmd_zoom "$1" "$2" "${3:-}"
+        ;;
+    help|--help|-h)
+        cmd_help
+        ;;
+    *)
+        die "unknown command: $command (try: videx help)"
+        ;;
+esac
